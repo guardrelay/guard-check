@@ -1,0 +1,14 @@
+services:
+  guard-check:
+    build: .
+    ports:
+      - "127.0.0.1:8420:8420"
+    environment:
+      - GUARD_CHECK_DATA_DIR=/data
+      - GUARD_CHECK_PUBLIC_ORIGIN=http://127.0.0.1:8420
+    volumes:
+      - guard_check_data:/data
+    restart: unless-stopped
+
+volumes:
+  guard_check_data:
