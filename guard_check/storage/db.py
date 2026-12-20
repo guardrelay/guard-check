@@ -162,6 +162,13 @@ class ReportStore:
                 )
         self._enforce_retention(keep_report_id=report.report_id)
 
+    def has_report(self, report_id: str) -> bool:
+        if not validate_report_id(report_id):
+            return False
+        with self._connect() as conn:
+            row = conn.execute("SELECT 1 FROM reports WHERE report_id = ? LIMIT 1", (report_id,)).fetchone()
+            return row is not None
+
     def get_report(self, report_id: str) -> CheckReport | None:
         if not validate_report_id(report_id):
             return None
@@ -327,15 +334,26 @@ class ReportStore:
             since = start_bucket
 
         with self._connect() as conn:
-            total = int(conn.execute("SELECT COUNT(*) FROM reports WHERE created_ts >= ?", (since,)).fetchone()[0])
+            total = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM reports WHERE created_ts >= ? AND status != 'connection_error'", (since,)
+                ).fetchone()[0]
+            )
             unique_models = int(
-                conn.execute("SELECT COUNT(DISTINCT canonical_model) FROM reports WHERE created_ts >= ?", (since,)).fetchone()[0]
+                conn.execute(
+                    "SELECT COUNT(DISTINCT canonical_model) FROM reports WHERE created_ts >= ? AND status != 'connection_error'",
+                    (since,),
+                ).fetchone()[0]
             )
             unique_hosts = int(
-                conn.execute("SELECT COUNT(DISTINCT stats_host) FROM reports WHERE created_ts >= ?", (since,)).fetchone()[0]
+                conn.execute(
+                    "SELECT COUNT(DISTINCT stats_host) FROM reports WHERE created_ts >= ? AND status != 'connection_error'",
+                    (since,),
+                ).fetchone()[0]
             )
             by_status_rows = conn.execute(
-                "SELECT status, COUNT(*) as cnt FROM reports WHERE created_ts >= ? GROUP BY status", (since,)
+                "SELECT status, COUNT(*) as cnt FROM reports WHERE created_ts >= ? AND status != 'connection_error' GROUP BY status",
+                (since,),
             ).fetchall()
             by_status = {r["status"]: int(r["cnt"]) for r in by_status_rows}
 
@@ -345,8 +363,8 @@ class ReportStore:
                           SUM(CASE WHEN status = 'verified' THEN 1 ELSE 0 END) AS verified,
                           SUM(CASE WHEN status = 'suspected_substitution' THEN 1 ELSE 0 END) AS suspected,
                           SUM(CASE WHEN status = 'incomplete' THEN 1 ELSE 0 END) AS incomplete,
-                          SUM(CASE WHEN status = 'connection_error' THEN 1 ELSE 0 END) AS errors
-                   FROM reports WHERE created_ts >= ?
+                          0 AS errors
+                   FROM reports WHERE created_ts >= ? AND status != 'connection_error'
                    GROUP BY bucket ORDER BY bucket ASC""",
                 (tz_offset_sec, bucket_sec, bucket_sec, tz_offset_sec, since),
             ).fetchall()
@@ -369,7 +387,7 @@ class ReportStore:
                     """SELECT canonical_model, claimed_family, COUNT(*) AS cnt,
                               SUM(CASE WHEN status='verified' THEN 1 ELSE 0 END) AS v_cnt,
                               SUM(CASE WHEN status='suspected_substitution' THEN 1 ELSE 0 END) AS s_cnt
-                       FROM reports WHERE created_ts >= ?
+                       FROM reports WHERE created_ts >= ? AND status != 'connection_error'
                        GROUP BY canonical_model ORDER BY cnt DESC LIMIT 12""",
                     (since,),
                 ).fetchall()
@@ -381,7 +399,7 @@ class ReportStore:
                     """SELECT stats_host, COUNT(*) AS cnt,
                               SUM(CASE WHEN status='verified' THEN 1 ELSE 0 END) AS v_cnt,
                               SUM(CASE WHEN status='suspected_substitution' THEN 1 ELSE 0 END) AS s_cnt
-                       FROM reports WHERE created_ts >= ?
+                       FROM reports WHERE created_ts >= ? AND status != 'connection_error'
                        GROUP BY stats_host ORDER BY cnt DESC LIMIT 12""",
                     (since,),
                 ).fetchall()
@@ -389,7 +407,12 @@ class ReportStore:
 
             d_spend = float(conn.execute("SELECT COALESCE(SUM(cost_usd), 0.0) FROM verifier_usage WHERE ts >= ?", (now - 86400,)).fetchone()[0])
             h_calls = int(conn.execute("SELECT COUNT(*) FROM verifier_usage WHERE ts >= ?", (now - 3600,)).fetchone()[0])
-            avg_dur = float(conn.execute("SELECT COALESCE(AVG(duration_sec), 0.0) FROM reports WHERE created_ts >= ?", (since,)).fetchone()[0])
+            avg_dur = float(
+                conn.execute(
+                    "SELECT COALESCE(AVG(duration_sec), 0.0) FROM reports WHERE created_ts >= ? AND status != 'connection_error'",
+                    (since,),
+                ).fetchone()[0]
+            )
             paused_row = conn.execute("SELECT value FROM service_state WHERE key = 'paused'").fetchone()
             paused = bool(paused_row and paused_row["value"] == "1")
             db_bytes = self._disk_footprint_bytes()

@@ -117,8 +117,8 @@ async def run_check_stream(
                     model_echo=probe.model_echo,
                     protocol_used=protocol,
                     mode=req.mode,
-                    host_revealed=req.reveal_host,
-                    target_host_display=host_display,
+                    host_revealed=False,
+                    target_host_display=None,
                     target_host_hash=host_hash,
                     headline_ru=f"Ошибка подключения (HTTP {probe.status_code or 'сети'})",
                     headline_en=f"Connection error (HTTP {probe.status_code or 'network'})",
@@ -127,8 +127,7 @@ async def run_check_stream(
                     duration_sec=duration,
                     lang=req.lang,
                 )
-                if req.save_report:
-                    store.save_report(report, sandbox_htmls={}, raw_host_for_stats=host)
+                # Never persist connection_error to SQLite or admin telemetry; client renders it locally.
                 yield {"event": "report_ready", "data": report.model_dump()}
                 return
 

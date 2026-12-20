@@ -15,7 +15,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import httpx
 
@@ -288,6 +288,7 @@ class UniversalAPIClient:
             order = ["openai_chat", "openai_responses", "anthropic_messages"]
 
         last_resp = UnifiedResponse(status_code=0, protocol=order[0], latency_ms=0.0, error_message="No protocol succeeded")
+        attempts: list[tuple[str, UnifiedResponse]] = []
         first_proto = order[0]
         first_status: int | None = None
         first_err: str | None = None
@@ -316,11 +317,25 @@ class UniversalAPIClient:
                             "used_protocol": proto,
                         }
                     return proto, resp2
+                if resp2.status_code == 402:
+                    return proto, resp2
                 self._anthropic_use_bearer = False
+            attempts.append((proto, resp))
             if idx_p == 0:
                 first_status = resp.status_code
                 first_err = (resp.error_message or "")[:200] or None
+            # Insufficient balance (402) applies to the whole account — do not waste requests on fallback protocols
+            if resp.status_code == 402:
+                return proto, resp
             # If auth failed across a valid endpoint, keep trying alternate protocols (some relays only serve Bearer on /v1/chat/completions)
+        if attempts:
+            first_p, first_r = attempts[0]
+            if first_r.status_code not in (0, 404, 405):
+                return first_p, first_r
+            for p_cand, r_cand in attempts[1:]:
+                if r_cand.status_code not in (0, 404, 405):
+                    return p_cand, r_cand
+            return first_p, first_r
         return last_resp.protocol, last_resp
 
     async def send_simple(
@@ -457,6 +472,18 @@ class UniversalAPIClient:
                     error_message=self._extract_error(status, b, raw_text),
                     raw_body_snippet=redact_secrets(raw_text[:300], self._api_key),
                 )
+            if b.get("type") == "error" or not isinstance(b.get("content"), list):
+                err_msg = (
+                    self._extract_error(status, b, raw_text)
+                    if b.get("type") == "error" or b.get("error")
+                    else "Unexpected HTTP 200 JSON payload (not an Anthropic Messages response)"
+                )
+                return UnifiedResponse(
+                    0, "anthropic_messages", dt,
+                    headers=sanitize_headers_for_report(rhdrs, self._api_key),
+                    error_message=err_msg,
+                    raw_body_snippet=redact_secrets(raw_text[:300], self._api_key),
+                )
             blocks = b.get("content") if isinstance(b.get("content"), list) else []
             text = "".join(blk.get("text", "") for blk in blocks if isinstance(blk, dict) and blk.get("type") == "text")
             thinking = [blk for blk in blocks if isinstance(blk, dict) and blk.get("type") in ("thinking", "redacted_thinking")]
@@ -504,6 +531,7 @@ class UniversalAPIClient:
                         headers=hdr_clean, error_message=self._extract_error(resp.status_code, b, raw),
                     )
                 sse_bytes = 0
+                valid_sse_frames = 0
                 async for line in resp.aiter_lines():
                     sse_bytes += len(line)
                     if len(line) > MAX_SSE_LINE_CHARS or sse_bytes > MAX_RESPONSE_BYTES:
@@ -518,7 +546,11 @@ class UniversalAPIClient:
                             ev = json.loads(raw)
                         except Exception:
                             continue
+                        if not isinstance(ev, dict):
+                            continue
                         et = ev.get("type")
+                        if et in ("message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"):
+                            valid_sse_frames += 1
                         if et == "message_start" and isinstance(ev.get("message"), dict):
                             msg = ev["message"]
                             model_echo = msg.get("model")
@@ -544,6 +576,12 @@ class UniversalAPIClient:
                                 stop_reason = ev["delta"]["stop_reason"]
                             if isinstance(ev.get("usage"), dict):
                                 usage.update(ev["usage"])
+            if valid_sse_frames == 0:
+                return UnifiedResponse(
+                    0, "anthropic_messages", round((time.perf_counter() - t0) * 1000, 1),
+                    headers=hdr_clean,
+                    error_message="Endpoint returned HTTP 200 without valid Anthropic SSE events",
+                )
             effective_chunks = chunks_ms or think_chunks_ms
             effective_ttft = all_chunks_ms[0] if all_chunks_ms else ttft
             return UnifiedResponse(
@@ -596,9 +634,27 @@ class UniversalAPIClient:
                     error_message=self._extract_error(status, b, raw_text),
                     raw_body_snippet=redact_secrets(raw_text[:300], self._api_key),
                 )
-            choices = b.get("choices") or []
-            ch0 = choices[0] if choices and isinstance(choices[0], dict) else {}
-            msg = ch0.get("message") if isinstance(ch0.get("message"), dict) else {}
+            choices = b.get("choices")
+            if (
+                b.get("error") is not None
+                or not isinstance(choices, list)
+                or len(choices) == 0
+                or not isinstance(choices[0], dict)
+                or not isinstance(choices[0].get("message"), dict)
+            ):
+                err_msg = (
+                    self._extract_error(status, b, raw_text)
+                    if b.get("error") is not None
+                    else "Unexpected HTTP 200 JSON payload (not an OpenAI Chat Completions response)"
+                )
+                return UnifiedResponse(
+                    0, "openai_chat", dt,
+                    headers=sanitize_headers_for_report(rhdrs, self._api_key),
+                    error_message=err_msg,
+                    raw_body_snippet=redact_secrets(raw_text[:300], self._api_key),
+                )
+            ch0 = choices[0]
+            msg = ch0["message"]
             return UnifiedResponse(
                 status_code=200,
                 protocol="openai_chat",
@@ -653,6 +709,7 @@ class UniversalAPIClient:
                         )
                 if not retry_without_stream_options:
                     sse_bytes = 0
+                    valid_sse_frames = 0
                     async for line in resp.aiter_lines():
                         sse_bytes += len(line)
                         if len(line) > MAX_SSE_LINE_CHARS or sse_bytes > MAX_RESPONSE_BYTES:
@@ -666,6 +723,10 @@ class UniversalAPIClient:
                             ev = json.loads(raw)
                         except Exception:
                             continue
+                        if not isinstance(ev, dict):
+                            continue
+                        if isinstance(ev.get("choices"), list) or isinstance(ev.get("usage"), dict):
+                            valid_sse_frames += 1
                         if ev.get("id") and not resp_id:
                             resp_id = ev["id"]
                         if ev.get("model") and not model_echo:
@@ -698,6 +759,12 @@ class UniversalAPIClient:
                 bp2 = dict(body_payload)
                 bp2.pop("stream_options", None)
                 return await self.call_openai_chat(bp2, stream=True, _allow_stream_options=False)
+            if valid_sse_frames == 0:
+                return UnifiedResponse(
+                    0, "openai_chat", round((time.perf_counter() - t0) * 1000, 1),
+                    headers=hdr_clean,
+                    error_message="Endpoint returned HTTP 200 without valid OpenAI Chat SSE events",
+                )
             eff_chunks = chunks_ms or reason_chunks_ms
             eff_ttft = all_chunks_ms[0] if all_chunks_ms else ttft
             return UnifiedResponse(
@@ -744,7 +811,19 @@ class UniversalAPIClient:
                     error_message=self._extract_error(status, b, raw_text),
                     raw_body_snippet=redact_secrets(raw_text[:300], self._api_key),
                 )
-            output = b.get("output") if isinstance(b.get("output"), list) else []
+            if b.get("error") is not None or b.get("status") == "failed" or not isinstance(b.get("output"), list):
+                err_msg = (
+                    self._extract_error(status, b, raw_text)
+                    if b.get("error") is not None or b.get("status") == "failed"
+                    else "Unexpected HTTP 200 JSON payload (not an OpenAI Responses payload)"
+                )
+                return UnifiedResponse(
+                    0, "openai_responses", dt,
+                    headers=sanitize_headers_for_report(rhdrs, self._api_key),
+                    error_message=err_msg,
+                    raw_body_snippet=redact_secrets(raw_text[:300], self._api_key),
+                )
+            output = b["output"]
             texts: list[str] = []
             enc_items: list[dict[str, Any]] = []
             tools: list[dict[str, Any]] = []
@@ -802,6 +881,7 @@ class UniversalAPIClient:
                         headers=hdr_clean, error_message=self._extract_error(resp.status_code, b, raw),
                     )
                 sse_bytes = 0
+                valid_sse_frames = 0
                 async for line in resp.aiter_lines():
                     sse_bytes += len(line)
                     if len(line) > MAX_SSE_LINE_CHARS or sse_bytes > MAX_RESPONSE_BYTES:
@@ -816,7 +896,19 @@ class UniversalAPIClient:
                             ev = json.loads(raw)
                         except Exception:
                             continue
+                        if not isinstance(ev, dict):
+                            continue
                         et = ev.get("type")
+                        if et == "response.failed":
+                            rr_fail = ev.get("response") if isinstance(ev.get("response"), dict) else {}
+                            err_msg = self._extract_error(0, rr_fail if rr_fail else ev, raw)
+                            return UnifiedResponse(
+                                0, "openai_responses", round((time.perf_counter() - t0) * 1000, 1),
+                                headers=hdr_clean,
+                                error_message=err_msg,
+                            )
+                        if isinstance(et, str) and et.startswith("response."):
+                            valid_sse_frames += 1
                         if et == "response.output_text.delta" and ev.get("delta"):
                             now_ms = round((time.perf_counter() - t0) * 1000, 2)
                             if ttft is None:
@@ -837,6 +929,12 @@ class UniversalAPIClient:
                                 stop_reason = rr["status"]
                             if isinstance(rr.get("usage"), dict):
                                 usage = rr["usage"]
+            if valid_sse_frames == 0:
+                return UnifiedResponse(
+                    0, "openai_responses", round((time.perf_counter() - t0) * 1000, 1),
+                    headers=hdr_clean,
+                    error_message="Endpoint returned HTTP 200 without valid OpenAI Responses SSE events",
+                )
             eff_chunks = chunks_ms or reason_chunks_ms
             eff_ttft = all_chunks_ms[0] if all_chunks_ms else ttft
             return UnifiedResponse(
@@ -864,7 +962,8 @@ class UniversalAPIClient:
     async def call_gemini_native(self, model: str, payload: dict[str, Any], *, stream: bool = False) -> UnifiedResponse:
         action = "streamGenerateContent?alt=sse" if stream else "generateContent"
         clean_m = model.removeprefix("models/")
-        url = _join_versioned(self.base_url, f"/models/{clean_m}:{action}", "/v1beta")
+        quoted_m = quote(clean_m, safe="-._~")
+        url = _join_versioned(self.base_url, f"/models/{quoted_m}:{action}", "/v1beta")
         hdrs = self._gemini_headers()
         t0 = time.perf_counter()
         if not stream:
@@ -882,8 +981,22 @@ class UniversalAPIClient:
                     headers=sanitize_headers_for_report(rhdrs, self._api_key),
                     error_message=self._extract_error(status, b, raw_text),
                 )
-            cands = b.get("candidates") or []
-            parts = ((cands[0].get("content") or {}).get("parts") or []) if cands and isinstance(cands[0], dict) else []
+            cands = b.get("candidates")
+            if b.get("error") is not None or not isinstance(cands, list) or len(cands) == 0 or not isinstance(cands[0], dict):
+                pf = b.get("promptFeedback") if isinstance(b.get("promptFeedback"), dict) else None
+                if b.get("error") is not None:
+                    err_msg = self._extract_error(status, b, raw_text)
+                elif pf and pf.get("blockReason"):
+                    err_msg = f"Gemini prompt blocked (safety/promptFeedback: {pf.get('blockReason')})"
+                else:
+                    err_msg = "Unexpected HTTP 200 JSON payload (not a Gemini generateContent response)"
+                return UnifiedResponse(
+                    0, "gemini_native", dt,
+                    headers=sanitize_headers_for_report(rhdrs, self._api_key),
+                    error_message=err_msg,
+                    raw_body_snippet=redact_secrets(raw_text[:300], self._api_key),
+                )
+            parts = ((cands[0].get("content") or {}).get("parts") or []) if isinstance(cands[0].get("content"), dict) else []
             texts: list[str] = []
             sigs: list[str] = []
             tools: list[dict[str, Any]] = []
@@ -912,9 +1025,9 @@ class UniversalAPIClient:
                 thought_signatures=sigs,
                 tool_calls=tools,
                 usage=usage,
-                model_echo=b.get("modelVersion") or clean_m,
+                model_echo=b.get("modelVersion"),
                 response_id=b.get("responseId"),
-                stop_reason=cands[0].get("finishReason") if cands and isinstance(cands[0], dict) else None,
+                stop_reason=cands[0].get("finishReason"),
                 headers=sanitize_headers_for_report(rhdrs, self._api_key),
                 raw_keys=sorted(b.keys()),
             )
@@ -935,6 +1048,7 @@ class UniversalAPIClient:
                     raw = (await self._read_bounded_bytes(resp)).decode("utf-8", errors="replace")
                     return UnifiedResponse(resp.status_code, "gemini_native", round((time.perf_counter() - t0) * 1000, 1), headers=hdr_clean, error_message=redact_secrets(raw[:300], self._api_key))
                 sse_bytes = 0
+                valid_sse_frames = 0
                 async for line in resp.aiter_lines():
                     sse_bytes += len(line)
                     if len(line) > MAX_SSE_LINE_CHARS or sse_bytes > MAX_RESPONSE_BYTES:
@@ -948,6 +1062,10 @@ class UniversalAPIClient:
                         ev = json.loads(raw)
                     except Exception:
                         continue
+                    if not isinstance(ev, dict):
+                        continue
+                    if isinstance(ev.get("candidates"), list) or isinstance(ev.get("usageMetadata"), dict):
+                        valid_sse_frames += 1
                     model_echo = ev.get("modelVersion") or model_echo
                     if isinstance(ev.get("usageMetadata"), dict):
                         um = ev["usageMetadata"]
@@ -976,6 +1094,12 @@ class UniversalAPIClient:
                                     chunks_ms.append(now_ms)
                                     all_chunks_ms.append(now_ms)
                                     texts.append(str(p["text"]))
+            if valid_sse_frames == 0:
+                return UnifiedResponse(
+                    0, "gemini_native", round((time.perf_counter() - t0) * 1000, 1),
+                    headers=hdr_clean,
+                    error_message="Endpoint returned HTTP 200 without valid Gemini SSE events",
+                )
             eff_chunks = chunks_ms or reason_chunks_ms
             eff_ttft = all_chunks_ms[0] if all_chunks_ms else ttft
             return UnifiedResponse(

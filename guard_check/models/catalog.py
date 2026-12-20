@@ -272,25 +272,25 @@ def estimate_check_cost(
         n_v = max(1, n_visual)
         in_tok, out_tok = 350 * n_v, 2200 * n_v
         requests = n_v
-        est_sec = 14 * n_v
+        est_sec = 20 * n_v
     elif mode == "quick":
         in_tok, out_tok = 6500, 1400
         requests = 9
-        est_sec = 25
+        est_sec = 90
     else:
         in_tok, out_tok = 19500, 5200
         requests = 24
-        est_sec = 65
+        est_sec = 165
         if n_visual > 0:
             in_tok += 350 * n_visual
             out_tok += 2200 * n_visual
             requests += n_visual
-            est_sec += 12 * n_visual
+            est_sec += 20 * n_visual
         if include_long_context:
             in_tok += 64000
             out_tok += 400
             requests += 2
-            est_sec += 25
+            est_sec += 40
     cost = (in_tok / 1_000_000.0) * prof.price_in_per_1m + (out_tok / 1_000_000.0) * prof.price_out_per_1m
     return {
         "canonical_model": prof.canonical_id,

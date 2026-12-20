@@ -20,6 +20,8 @@ from typing import Any
 
 import anyio
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.routing import Match
@@ -37,6 +39,7 @@ from guard_check.models.schemas import (
     PauseRequest,
     VisualRequest,
     VisualTestKind,
+    validate_model_name,
 )
 from guard_check.protocols.client import UniversalAPIClient
 from guard_check.security.sanitizer import SANDBOX_HTTP_CSP
@@ -112,6 +115,20 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
     app.state.config = cfg
     app.state.store = store
 
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        sanitized: list[dict[str, Any]] = []
+        for err in exc.errors():
+            item = dict(err)
+            item.pop("input", None)
+            loc = item.get("loc") or ()
+            if any(str(part) == "api_key" for part in loc):
+                item.pop("ctx", None)
+            elif isinstance(item.get("ctx"), dict):
+                item["ctx"] = {k: str(v) for k, v in item["ctx"].items()}
+            sanitized.append(item)
+        return JSONResponse(status_code=422, content={"detail": jsonable_encoder(sanitized)})
+
     def _client_ip(request: Request) -> str:
         peer = request.client.host if request.client else "unknown"
         # Trust proxy headers ONLY when the direct TCP peer is the local nginx reverse proxy
@@ -180,12 +197,16 @@ def create_app(config: ServerConfig | None = None) -> FastAPI:
         visual_test: VisualTestKind | None = Query("pelican"),
         visual_tests: str | None = Query(None),
     ) -> dict[str, Any]:
+        try:
+            clean_model = validate_model_name(model)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from None
         vt_list: list[str] | None = None
         if visual_tests is not None:
             valid = {"pelican", "hexagon_ball", "analog_clock", "weather_card"}
             vt_list = [x.strip() for x in visual_tests.split(",") if x.strip() in valid]
         return estimate_check_cost(
-            model,
+            clean_model,
             mode=mode,
             include_long_context=include_long_context,
             visual_test=visual_test,

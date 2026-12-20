@@ -100,7 +100,17 @@ def validate_target_url(
     allow_insecure_local_test: bool = False,
 ) -> tuple[str, str, int]:
     """Validate URL syntax, scheme, port, and literal IP (if any). Returns (scheme, host, port)."""
-    parsed = urlparse(url.strip())
+    raw = (url or "").strip()
+    if not raw:
+        raise SSRFBlockedError("Target URL must include a valid hostname.")
+    if any(ch.isspace() or ord(ch) <= 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in raw) or "\\" in raw:
+        raise SSRFBlockedError("Target URL contains forbidden whitespace, backslash, or control characters.")
+    if "?" in raw or "#" in raw or ";" in raw:
+        raise SSRFBlockedError("Target URL must not contain query parameters, path params, or fragments.")
+
+    parsed = urlparse(raw)
+    if parsed.query or parsed.fragment or parsed.params:
+        raise SSRFBlockedError("Target URL must not contain query parameters, path params, or fragments.")
     scheme = (parsed.scheme or "").lower()
     host = (parsed.hostname or "").strip().lower()
     if not host:

@@ -173,6 +173,25 @@ async def run_layer1_crypto_and_protocol(
             summary_en=f"Endpoint echoed a different model within the same family: {model_echo} vs {profile.canonical_id}.",
             evidence={"response_id": rid, "model_echo": model_echo, "canonical_echo": echo_canon, "claimed": profile.canonical_id},
         ))
+    elif not rid and not model_echo:
+        detectors.append(DetectorResult(
+            id="l1_protocol_trace",
+            layer=1,
+            name_ru="Протокольный след и эхо модели",
+            name_en="Protocol trace & model echo",
+            status="info",
+            weight=0.0,
+            score=None,
+            summary_ru=f"Протокол {protocol}: сервер не вернул ID ответа и эхо модели; след протокола не учитывается в балле.",
+            summary_en=f"Protocol {protocol}: endpoint omitted both response ID and model echo; protocol trace excluded from score.",
+            evidence={
+                "response_id": "",
+                "model_echo": "",
+                "system_fingerprint": probe_resp.system_fingerprint,
+                "service_tier": probe_resp.service_tier,
+                "headers_sample": {k: v for k, v in list(probe_resp.headers.items())[:10]},
+            },
+        ))
     else:
         detectors.append(DetectorResult(
             id="l1_protocol_trace",

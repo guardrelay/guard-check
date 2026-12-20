@@ -2,13 +2,33 @@
 from __future__ import annotations
 
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+import re
+from pydantic import BaseModel, Field, field_validator
 
 VerdictStatus = Literal["verified", "suspected_substitution", "incomplete", "connection_error"]
 DetectorStatus = Literal["pass", "fail", "warn", "info", "skip"]
 ProtocolKind = Literal["auto", "anthropic_messages", "openai_chat", "openai_responses", "gemini_native"]
 CheckMode = Literal["quick", "full", "visual"]
 VisualTestKind = Literal["pelican", "hexagon_ball", "analog_clock", "weather_card"]
+
+_MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@+\[\]-]{0,159}$")
+_API_KEY_ASCII_RE = re.compile(r"^[\x21-\x7e]{1,512}$")
+
+
+def validate_model_name(raw: str) -> str:
+    val = (raw or "").strip()
+    if not val or len(val) > 160 or not _MODEL_ID_RE.match(val):
+        raise ValueError("Invalid model identifier: only letters, digits, and . _ : / @ + [ ] - are allowed.")
+    if ".." in val or "//" in val or val.endswith("/"):
+        raise ValueError("Invalid model identifier: path traversal or empty segments are not allowed.")
+    return val
+
+
+def validate_api_key_ascii(raw: str) -> str:
+    val = (raw or "").strip()
+    if not val or len(val) > 512 or not _API_KEY_ASCII_RE.match(val):
+        raise ValueError("Invalid API key: must contain only visible ASCII characters without spaces or line breaks.")
+    return val
 
 
 class CheckRequest(BaseModel):
@@ -23,6 +43,16 @@ class CheckRequest(BaseModel):
     reveal_host: bool = False
     lang: Literal["ru", "en"] = "ru"
     save_report: bool = True
+
+    @field_validator("model")
+    @classmethod
+    def _v_model(cls, v: str) -> str:
+        return validate_model_name(v)
+
+    @field_validator("api_key")
+    @classmethod
+    def _v_api_key(cls, v: str) -> str:
+        return validate_api_key_ascii(v)
 
     def resolved_visual_tests(self) -> list[VisualTestKind]:
         if self.visual_tests is not None:
@@ -45,11 +75,26 @@ class VisualRequest(BaseModel):
     reveal_host: bool = False
     lang: Literal["ru", "en"] = "ru"
 
+    @field_validator("model")
+    @classmethod
+    def _v_model(cls, v: str) -> str:
+        return validate_model_name(v)
+
+    @field_validator("api_key")
+    @classmethod
+    def _v_api_key(cls, v: str) -> str:
+        return validate_api_key_ascii(v)
+
 
 class DiscoverModelsRequest(BaseModel):
     base_url: str = Field(..., min_length=4, max_length=512)
     api_key: str = Field(..., min_length=1, max_length=512)
     protocol: ProtocolKind = "auto"
+
+    @field_validator("api_key")
+    @classmethod
+    def _v_api_key(cls, v: str) -> str:
+        return validate_api_key_ascii(v)
 
 
 class EstimateRequest(BaseModel):
@@ -58,6 +103,11 @@ class EstimateRequest(BaseModel):
     include_long_context: bool = False
     visual_test: VisualTestKind | None = "pelican"
     visual_tests: list[VisualTestKind] | None = None
+
+    @field_validator("model")
+    @classmethod
+    def _v_model(cls, v: str) -> str:
+        return validate_model_name(v)
 
 
 class PauseRequest(BaseModel):
